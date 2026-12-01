@@ -1,29 +1,53 @@
 package org.draken.usagi.core.network
 
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.IOException
 import org.draken.usagi.core.exceptions.CloudFlareBlockedException
 import org.draken.usagi.core.exceptions.CloudFlareProtectedException
+import org.draken.usagi.core.network.cookies.MutableCookieJar
 import org.draken.usagi.core.network.webview.CloudFlareLog
+import org.draken.usagi.core.network.webview.WebViewExecutor
 import tsuki.model.MangaSource
 import tsuki.network.CloudFlareHelper
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Provider
+import javax.inject.Singleton
 
-class CloudFlareInterceptor : Interceptor {
-	override fun intercept(chain: Interceptor.Chain): Response {
-		val request = chain.request()
-		val response = chain.proceed(request)
-		val protection = CloudFlareHelper.checkResponseForProtection(response)
-		if (protection != CloudFlareHelper.PROTECTION_NOT_DETECTED || response.code >= 400) {
-			CloudFlareLog.d(
-				"${request.method} ${request.url} -> ${response.code} " +
-					"mitigated=${response.header("cf-mitigated")} " +
-					"clearance=${request.header("Cookie")?.contains("cf_clearance")}" +
-					" protection=$protection",
-			)
-		}
-		return when (protection) {
-			CloudFlareHelper.PROTECTION_BLOCKED -> {
+private const val CF_MITIGATED = "cf-mitigated"
+private const val FALLBACK_TIMEOUT_MS = 15_000L
+private const val MAX_FALLBACK_FAILURES = 3
+private const val MAX_FALLBACK_BODY = 4_000_000
+private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp")
+
+@Singleton
+class CloudFlareInterceptor
+	@Inject
+	constructor(
+		private val webViewExecutorProvider: Provider<WebViewExecutor>,
+		private val cookieJar: MutableCookieJar,
+	) : Interceptor {
+		private val fallbackFailures = ConcurrentHashMap<String, Int>()
+
+		override fun intercept(chain: Interceptor.Chain): Response {
+			val request = chain.request()
+			val response = chain.proceed(request)
+			val protection = CloudFlareHelper.checkResponseForProtection(response)
+			val mitigated = response.header(CF_MITIGATED)
+			if (protection != CloudFlareHelper.PROTECTION_NOT_DETECTED || response.code >= 400 || mitigated != null) {
+				CloudFlareLog.d(
+					"${request.method} ${request.url} -> ${response.code} " +
+						"mitigated=$mitigated protection=$protection clearance=${hasClearance(request)}",
+				)
+			}
+			if (protection == CloudFlareHelper.PROTECTION_BLOCKED) {
 				response.closeThrowing(
 					CloudFlareBlockedException(
 						url = request.url.toString(),
@@ -31,46 +55,103 @@ class CloudFlareInterceptor : Interceptor {
 					),
 				)
 			}
-
-			CloudFlareHelper.PROTECTION_CAPTCHA -> {
-				response.closeThrowing(
-					CloudFlareProtectedException(
-						url = request.url.toString(),
-						source = request.tag(MangaSource::class.java),
-						headers = request.headers,
-					),
-				)
+			// Cloudflare answers with 200/403/503 and marks the body with `cf-mitigated`; the helper
+			// alone misses the 403 case, which used to reach the parser as content.
+			val challenged =
+				protection == CloudFlareHelper.PROTECTION_CAPTCHA ||
+					mitigated.equals("challenge", ignoreCase = true) ||
+					mitigated.equals("managed", ignoreCase = true)
+			if (!challenged) {
+				return response
 			}
+			response.closeQuietly()
+			// A clearance earned by the WebView is bound to that client, so OkHttp can still be refused
+			// while the same URL loads fine in the page. Replay it there before giving up.
+			tryWebViewFallback(request)?.let { return it }
+			throw CloudFlareProtectedException(
+				url = request.url.toString(),
+				source = request.tag(MangaSource::class.java),
+				headers = request.headers,
+			)
+		}
 
-			else -> {
-				if (response.isMitigatedChallenge()) {
-					response.closeThrowing(
-						CloudFlareProtectedException(
-							url = request.url.toString(),
-							source = request.tag(MangaSource::class.java),
-							headers = request.headers,
-						),
-					)
-				} else {
-					response
-				}
+		private fun hasClearance(request: Request): Boolean =
+			runCatching {
+				CloudFlareHelper.getClearanceCookie(cookieJar, request.url.toString()) != null
+			}.getOrDefault(false)
+
+		private fun tryWebViewFallback(request: Request): Response? {
+			if (!request.method.equals("GET", ignoreCase = true)) return null
+			// The replay decodes the body as text, so binary fetches must keep using OkHttp.
+			if (isBinaryRequest(request)) return null
+			val host = request.url.host
+			if ((fallbackFailures[host] ?: 0) >= MAX_FALLBACK_FAILURES) return null
+			if (!hasClearance(request)) {
+				CloudFlareLog.d("no clearance for $host yet, fallback skipped")
+				return null
+			}
+			val fetched =
+				runCatching {
+					runBlocking {
+						withTimeoutOrNull(FALLBACK_TIMEOUT_MS + 5_000L) {
+							webViewExecutorProvider
+								.get()
+								.fetchThroughWebView(
+									url = request.url.toString(),
+									userAgent = request.header(CommonHeaders.USER_AGENT),
+									timeout = FALLBACK_TIMEOUT_MS,
+								)
+						}
+					}
+				}.onFailure {
+					CloudFlareLog.w("webview fallback error: ${it.javaClass.simpleName}: ${it.message}")
+				}.getOrNull()
+			if (fetched == null || fetched.status !in 200..299 ||
+				fetched.body.length > MAX_FALLBACK_BODY || looksLikeChallenge(fetched.body)
+			) {
+				fallbackFailures[host] = (fallbackFailures[host] ?: 0) + 1
+				CloudFlareLog.w("webview fallback failed for ${request.url} (status=${fetched?.status})")
+				return null
+			}
+			fallbackFailures.remove(host)
+			CloudFlareLog.w(
+				"webview fallback served ${request.url} (${fetched.status}, ${fetched.body.length} chars)",
+			)
+			val mediaType = fetched.contentType?.toMediaTypeOrNull() ?: "text/html".toMediaTypeOrNull()
+			return Response
+				.Builder()
+				.request(request)
+				.protocol(Protocol.HTTP_1_1)
+				.code(fetched.status)
+				.message("OK")
+				.body(fetched.body.toResponseBody(mediaType))
+				.build()
+		}
+
+		private fun isBinaryRequest(request: Request): Boolean {
+			val accept = request.header("Accept").orEmpty().lowercase()
+			if (accept.contains("image/")) return true
+			val path = request.url.encodedPath.lowercase()
+			return IMAGE_EXTENSIONS.any { path.endsWith(it) }
+		}
+
+		private fun looksLikeChallenge(body: String): Boolean =
+			body.contains("__cf_chl_opt") || body.contains("Just a moment", ignoreCase = true)
+
+		private fun Response.closeQuietly() {
+			try {
+				close()
+			} catch (e: Exception) {
+				CloudFlareLog.w("closing the challenged response failed: ${e.javaClass.simpleName}")
 			}
 		}
-	}
 
-	/**
-	 * Cloudflare can serve a challenge with a 200 status and mark it with `cf-mitigated`. The
-	 * helper only looks at 403/503 bodies, so those pages would otherwise reach the parser as
-	 * content.
-	 */
-	private fun Response.isMitigatedChallenge(): Boolean = code == 200 && header("cf-mitigated")?.equals("challenge", ignoreCase = true) == true
-
-	private fun Response.closeThrowing(error: IOException): Nothing {
-		try {
-			close()
-		} catch (e: Exception) {
-			error.addSuppressed(e)
+		private fun Response.closeThrowing(error: IOException): Nothing {
+			try {
+				close()
+			} catch (e: Exception) {
+				error.addSuppressed(e)
+			}
+			throw error
 		}
-		throw error
 	}
-}

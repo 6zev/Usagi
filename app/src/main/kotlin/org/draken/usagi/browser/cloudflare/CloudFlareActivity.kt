@@ -210,6 +210,11 @@ class CloudFlareActivity :
 					it.printStackTraceDebug()
 					return@withContext true
 				}
+			val cookieNames =
+				runCatching { cookieJar.loadForRequest(url).map { it.name } }
+					.onFailure { CloudFlareLog.w("cannot read the cookie jar: ${it.javaClass.simpleName}") }
+					.getOrNull()
+			CloudFlareLog.d("verify cookies=$cookieNames ua=${userAgent?.take(40)} url=$url")
 			runCatching {
 				verifyClient.newCall(request).execute().use { response ->
 					val mitigated = response.header("cf-mitigated")

@@ -15,11 +15,13 @@ internal data class ChallengeProbe(
 	 * An unreadable document counts as pending: a callback that arrives as `null` (the page is
 	 * still loading or navigating) must never look like a solved challenge.
 	 *
-	 * `hasChallengePlatform` is deliberately excluded: Cloudflare injects the challenge-platform
-	 * script on healthy pages too, so it only feeds the "a challenge was seen here" bookkeeping.
+	 * `hasChlOpt` and `hasChallengePlatform` are deliberately excluded: a real device log showed both
+	 * still present on pages that had already been cleared (`probe="24;;251;complete"`), so keeping
+	 * them here made every resolved challenge wait forever. They only feed the "a challenge was seen
+	 * here" bookkeeping now.
 	 */
 	val isPending: Boolean
-		get() = !known || hasChallenge || hasChlOpt || (hasTurnstile && !hasToken)
+		get() = !known || hasChallenge || (hasTurnstile && !hasToken)
 
 	/** The document no longer shows any challenge artefact. */
 	val isClean: Boolean get() = known && !isPending

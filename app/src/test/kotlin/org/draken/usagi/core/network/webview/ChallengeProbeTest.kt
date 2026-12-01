@@ -71,11 +71,12 @@ class ChallengeProbeTest {
 	}
 
 	@Test
-	fun `the challenge page global keeps a rendered wall pending`() {
+	fun `the challenge page global alone does not keep a cleared page pending`() {
+		// A device log showed "24;;251;complete" on pages Cloudflare had already cleared.
 		val probe = parseChallengeProbe("\"8;;0;complete\"")
 		assertTrue(probe.hasChlOpt)
 		assertFalse(probe.hasChallenge)
-		assertTrue(probe.isPending)
+		assertFalse(probe.isPending)
 		assertEquals(0, probe.bodyTextLength)
 		assertEquals("complete", probe.readyState)
 	}

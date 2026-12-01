@@ -36,6 +36,13 @@ import javax.inject.Singleton
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
+/** A document the challenge WebView fetched on behalf of the app's HTTP stack. */
+data class WebViewResponse(
+	val status: Int,
+	val contentType: String?,
+	val body: String,
+)
+
 @Singleton
 class WebViewExecutor
 	@Inject
@@ -78,6 +85,54 @@ class WebViewExecutor
 							webView.evaluateJavascript(script) { result ->
 								cont.resume(result?.takeUnless { it == "null" })
 							}
+						}
+					} finally {
+						webView.reset()
+					}
+				}
+			}
+
+		/**
+		 * Replays a request from inside the challenge WebView itself.
+		 *
+		 * A clearance cookie is bound to the client that earned it, so a request built by OkHttp can be
+		 * refused by Cloudflare even though the cookie is present and valid (the WebView that solved the
+		 * challenge loads the same URL fine). Executing the fetch in the page reuses that exact
+		 * fingerprint: the same engine, the same user agent and the same cookie jar.
+		 */
+		suspend fun fetchThroughWebView(
+			url: String,
+			userAgent: String?,
+			timeout: Long,
+		): WebViewResponse? =
+			mutex.withLock {
+				withContext(Dispatchers.Main.immediate) {
+					val webView = obtainWebView()
+					try {
+						userAgent?.takeIf { it.isNotBlank() }?.let { webView.settings.userAgentString = it }
+						val origin =
+							url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" }
+								?: return@withContext null
+						CloudFlareLog.d("webview fetch start: $url")
+						val raw =
+							try {
+								withTimeoutOrNull(timeout) {
+									suspendCoroutine<Unit> { cont ->
+										webView.webViewClient = ContinuationResumeWebViewClient(cont)
+										webView.loadDataWithBaseURL(origin, FETCH_HOST_HTML, "text/html", null, null)
+									}
+									suspendCoroutine<String?> { cont ->
+										webView.evaluateJavascript(fetchScript(url)) { cont.resume(it) }
+									}
+								}
+							} catch (e: kotlinx.coroutines.CancellationException) {
+								throw e
+							} catch (e: Exception) {
+								CloudFlareLog.w("webview fetch error: ${e.javaClass.simpleName}: ${e.message}")
+								null
+							}
+						parseFetchPayload(raw).also {
+							CloudFlareLog.d("webview fetch result: ${it?.status} for $url")
 						}
 					} finally {
 						webView.reset()
@@ -217,9 +272,47 @@ class WebViewExecutor
 			isFocusableInTouchMode = true
 		}
 
+		private fun fetchScript(url: String): String {
+			val escaped = url.replace("\\", "\\\\").replace("'", "\\'")
+			return """
+				(function () {
+					try {
+						var x = new XMLHttpRequest();
+						x.open('GET', '$escaped', false);
+						x.withCredentials = true;
+						x.send();
+						var text = x.responseText || '';
+						var encoded = btoa(unescape(encodeURIComponent(text)));
+						return x.status + '|' + (x.getResponseHeader('Content-Type') || '') + '|' + encoded;
+					} catch (e) {
+						return '0||';
+					}
+				})()
+			"""
+		}
+
+		private fun parseFetchPayload(raw: String?): WebViewResponse? {
+			val value = raw?.trim()?.removeSurrounding("\"")?.replace("\\\"", "") ?: return null
+			val parts = value.split('|', limit = 3)
+			if (parts.size < 3) return null
+			val status = parts[0].trim().toIntOrNull() ?: return null
+			if (status <= 0) return null
+			val bytes =
+				runCatching { android.util.Base64.decode(parts[2], android.util.Base64.DEFAULT) }
+					.getOrNull() ?: return null
+			return WebViewResponse(
+				status = status,
+				contentType = parts[1].trim().takeUnless { it.isEmpty() },
+				body = String(bytes, Charsets.UTF_8),
+			)
+		}
+
 		private companion object {
 			/** Low enough to be invisible, non-zero because a fully transparent view is never drawn. */
 			private const val RENDER_ALPHA = 0.02f
+
+			/** Same-origin host document for the fetch, so the page shares the challenge's origin. */
+			private const val FETCH_HOST_HTML = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
 		}
 	}
 
