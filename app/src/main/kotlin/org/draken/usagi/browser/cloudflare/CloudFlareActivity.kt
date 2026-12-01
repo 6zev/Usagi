@@ -94,6 +94,13 @@ class CloudFlareActivity :
 				Snackbar.make(viewBinding.webView, e.getDisplayMessage(resources), Snackbar.LENGTH_LONG).show()
 			}
 			if (savedInstanceState == null) {
+				// A clearance that already failed once is refused again on every retry, and Cloudflare
+				// only issues a fresh one after the stale cookie is gone.
+				url.toHttpUrlOrNull()?.let { target ->
+					CloudFlareLog.d("dropping stale cloudflare cookies before solving")
+					clearCfCookies(target)
+					cfClient.resetClearanceBaseline()
+				}
 				onTitleChanged(getString(R.string.loading_), url)
 				viewBinding.webView.loadUrl(url)
 				scheduleWatchdog()
