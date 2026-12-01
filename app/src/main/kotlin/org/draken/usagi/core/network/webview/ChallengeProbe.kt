@@ -5,13 +5,24 @@ internal data class ChallengeProbe(
 	val hasChallenge: Boolean,
 	val hasTurnstile: Boolean,
 	val hasToken: Boolean,
+	val hasChlOpt: Boolean,
+	val hasChallengePlatform: Boolean,
+	val bodyTextLength: Int,
+	val readyState: String?,
 	val turnstileCenter: Pair<Int, Int>?,
 ) {
 	/**
 	 * An unreadable document counts as pending: a callback that arrives as `null` (the page is
 	 * still loading or navigating) must never look like a solved challenge.
+	 *
+	 * `hasChallengePlatform` is deliberately excluded: Cloudflare injects the challenge-platform
+	 * script on healthy pages too, so it only feeds the "a challenge was seen here" bookkeeping.
 	 */
-	val isPending: Boolean get() = !known || hasChallenge || (hasTurnstile && !hasToken)
+	val isPending: Boolean
+		get() = !known || hasChallenge || hasChlOpt || (hasTurnstile && !hasToken)
+
+	/** The document no longer shows any challenge artefact. */
+	val isClean: Boolean get() = known && !isPending
 }
 
 internal fun parseChallengeProbe(raw: String?): ChallengeProbe {
@@ -21,8 +32,11 @@ internal fun parseChallengeProbe(raw: String?): ChallengeProbe {
 			?.removeSurrounding("\"")
 			?.replace("\\\"", "")
 			.orEmpty()
-	val parts = value.split(';', limit = 2)
-	val flags = parts[0].toIntOrNull()
+	val parts = value.split(';')
+	val flags = parts[0].trim().toIntOrNull()
+	// A negative flag set is the script's own failure marker: nothing was observed at all.
+	val known = flags != null && flags >= 0
+	val bits = if (known) flags ?: 0 else 0
 	val center =
 		parts
 			.getOrNull(1)
@@ -34,10 +48,14 @@ internal fun parseChallengeProbe(raw: String?): ChallengeProbe {
 				xi to yi
 			}
 	return ChallengeProbe(
-		known = flags != null,
-		hasChallenge = flags != null && flags and FLAG_CHALLENGE != 0,
-		hasTurnstile = flags != null && flags and FLAG_TURNSTILE != 0,
-		hasToken = flags != null && flags and FLAG_TOKEN != 0,
+		known = known,
+		hasChallenge = bits and FLAG_CHALLENGE != 0,
+		hasTurnstile = bits and FLAG_TURNSTILE != 0,
+		hasToken = bits and FLAG_TOKEN != 0,
+		hasChlOpt = bits and FLAG_CF_OPT != 0,
+		hasChallengePlatform = bits and FLAG_CF_PLATFORM != 0,
+		bodyTextLength = parts.getOrNull(2)?.trim()?.toIntOrNull() ?: 0,
+		readyState = parts.getOrNull(3)?.trim()?.takeUnless { it.isEmpty() || it == "null" },
 		turnstileCenter = center,
 	)
 }
@@ -46,6 +64,8 @@ internal fun parseChallengeProbe(raw: String?): ChallengeProbe {
  * Reports whether the current document still shows a Cloudflare challenge or Turnstile widget,
  * whether the widget already produced a token, and where the widget sits on screen (in device
  * pixels) so the host can tap it when the check needs an interaction.
+ *
+ * Payload: `flags;x,y;textLength;readyState`, where a negative `flags` means "nothing readable".
  */
 internal const val CHALLENGE_PROBE_SCRIPT: String =
 	"""
@@ -55,13 +75,16 @@ internal const val CHALLENGE_PROBE_SCRIPT: String =
 			var body = doc.body || doc.documentElement;
 			var text = ((doc.title || '') + ' ' + (body ? (body.innerText || '') : '')).toLowerCase();
 			var tokenInput = doc.querySelector('input[name="cf-turnstile-response"]');
-			var widget = doc.querySelector('div.cf-turnstile, div#turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]');
+			var widget = doc.querySelector('div.cf-turnstile, div#cf-turnstile, div#turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]');
+			var chlOpt = typeof window._cf_chl_opt !== 'undefined';
+			var platform = !!(doc.querySelector('script[src*="/cdn-cgi/challenge-platform/"], iframe[src*="/cdn-cgi/challenge-platform/"]'));
 			var challenge = !!(
-				doc.querySelector('form#challenge-form, #challenge-stage, #cf-wrapper, #challenge-error-title, #challenge-running, #challenge-body-text, .cf-browser-verification, iframe[src*="/cdn-cgi/challenge-platform/"]') ||
+				doc.querySelector('form#challenge-form, #challenge-stage, #challenge-running, #cf-challenge-running, #cf-please-wait, #challenge-body-text, #challenge-error-title, #cf-wrapper, .cf-browser-verification') ||
 				text.indexOf('just a moment') >= 0 ||
 				text.indexOf('verify you are human') >= 0 ||
 				text.indexOf('attention required') >= 0 ||
-				text.indexOf('needs to review the security') >= 0
+				text.indexOf('needs to review the security') >= 0 ||
+				text.indexOf('checking your browser') >= 0
 			);
 			var center = null;
 			if (widget) {
@@ -78,10 +101,12 @@ internal const val CHALLENGE_PROBE_SCRIPT: String =
 					];
 				}
 			}
-			return ((challenge ? 1 : 0) | (widget ? 2 : 0) | (tokenInput && tokenInput.value ? 4 : 0)) +
-				(center ? ';' + center[0] + ',' + center[1] : '');
+			var flags = (challenge ? 1 : 0) | (widget ? 2 : 0) | (tokenInput && tokenInput.value ? 4 : 0) |
+				(chlOpt ? 8 : 0) | (platform ? 16 : 0);
+			var textLength = body ? ((body.innerText || '').length) : 0;
+			return flags + (center ? ';' + center[0] + ',' + center[1] : ';') + ';' + textLength + ';' + (doc.readyState || '');
 		} catch (e) {
-			// -1 sets every flag, so the host keeps waiting instead of declaring success
+			// -1 sets no flag at all, so the host keeps waiting instead of declaring success
 			return '-1';
 		}
 	})()
@@ -90,3 +115,5 @@ internal const val CHALLENGE_PROBE_SCRIPT: String =
 internal const val FLAG_CHALLENGE = 1
 internal const val FLAG_TURNSTILE = 2
 internal const val FLAG_TOKEN = 4
+internal const val FLAG_CF_OPT = 8
+internal const val FLAG_CF_PLATFORM = 16

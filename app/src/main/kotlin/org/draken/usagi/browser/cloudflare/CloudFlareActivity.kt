@@ -3,6 +3,7 @@ package org.draken.usagi.browser.cloudflare
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.webkit.CookieManager
 import android.view.Menu
 import android.view.MenuItem
 import androidx.activity.result.contract.ActivityResultContract
@@ -23,6 +24,7 @@ import org.draken.usagi.core.exceptions.resolve.CaptchaHandler
 import org.draken.usagi.core.model.MangaSource
 import org.draken.usagi.core.nav.AppRouter
 import org.draken.usagi.core.network.cookies.MutableCookieJar
+import org.draken.usagi.core.network.webview.CloudFlareLog
 import org.draken.usagi.core.parser.MangaParserRepository
 import org.draken.usagi.core.util.ext.getDisplayMessage
 import org.draken.usagi.core.util.ext.printStackTraceDebug
@@ -37,6 +39,7 @@ class CloudFlareActivity :
 	BaseBrowserActivity(),
 	CloudFlareCallback {
 	private var pendingResult = RESULT_CANCELED
+	private var restarts = 0
 
 	@Inject
 	lateinit var cookieJar: MutableCookieJar
@@ -57,7 +60,8 @@ class CloudFlareActivity :
 			finishAfterTransition()
 			return
 		}
-		cfClient = CloudFlareClient(cookieJar, this, adBlock, url)
+		CloudFlareLog.d("challenge screen for $url (sslBypass=$sslBypassEnabled)")
+		cfClient = CloudFlareClient(cookieJar, this, adBlock, url, sslBypassEnabled)
 		viewBinding.webView.webViewClient = cfClient
 		lifecycleScope.launch {
 			try {
@@ -68,6 +72,7 @@ class CloudFlareActivity :
 			if (savedInstanceState == null) {
 				onTitleChanged(getString(R.string.loading_), url)
 				viewBinding.webView.loadUrl(url)
+				scheduleWatchdog()
 			}
 		}
 	}
@@ -110,8 +115,23 @@ class CloudFlareActivity :
 		restartCheck()
 	}
 
+	override fun onSslError(
+		url: String,
+		errorCode: Int,
+	) {
+		val host = url.toHttpUrlOrNull()?.host ?: url
+		Snackbar
+			.make(
+				viewBinding.webView,
+				getString(R.string.ignore_ssl_errors) + ": " + host + " (" + errorCode + ")",
+				Snackbar.LENGTH_LONG,
+			).show()
+	}
+
 	override fun onCheckPassed() {
 		pendingResult = RESULT_OK
+		runCatching { CookieManager.getInstance().flush() }
+			.onFailure { it.printStackTraceDebug() }
 		lifecycleScope.launch {
 			val source = intent?.getStringExtra(AppRouter.KEY_SOURCE)
 			if (source != null) {
@@ -138,15 +158,45 @@ class CloudFlareActivity :
 				.ifNullOrEmpty { subtitle }
 	}
 
+	/**
+	 * Some zones keep serving the challenge even after the widget disappears. If the screen is still
+	 * unresolved after a while, reload it once instead of leaving the user on a dead page.
+	 */
+	private fun scheduleWatchdog() {
+		viewBinding.webView.postDelayed(watchdog, WATCHDOG_DELAY)
+	}
+
+	private val watchdog =
+		Runnable {
+			if (isFinishing || isDestroyed) return@Runnable
+			if (cfClient.isPassed()) return@Runnable
+			CloudFlareLog.w("no resolution after ${WATCHDOG_DELAY}ms, reloading the challenge once")
+			restartCheck()
+		}
+
 	private fun restartCheck() {
+		viewBinding.webView.removeCallbacks(watchdog)
+		if (restarts++ >= MAX_RESTARTS) {
+			CloudFlareLog.w("giving up after $restarts challenge reloads")
+			finishAfterTransition()
+			return
+		}
 		lifecycleScope.launch {
 			viewBinding.webView.stopLoading()
 			yield()
 			cfClient.reset()
 			val targetUrl = intent?.dataString?.toHttpUrlOrNull()
 			if (targetUrl != null) {
-				clearCfCookies(targetUrl)
+				// A clearance earned in this session must survive a reload: wiping it is what made a
+				// solved challenge look unsolved and sent the caller straight back into the wall.
+				// Only a second failure means the stored cookie itself is dead and worth dropping.
+				if (restarts > 1 || !cfClient.hasClearance()) {
+					CloudFlareLog.d("restart #$restarts: clearing stale cloudflare cookies")
+					clearCfCookies(targetUrl)
+				}
+				cfClient.resetClearanceBaseline()
 				viewBinding.webView.loadUrl(targetUrl.toString())
+				scheduleWatchdog()
 			}
 		}
 	}
@@ -172,5 +222,7 @@ class CloudFlareActivity :
 
 	companion object {
 		const val TAG = "CloudFlareActivity"
+		private const val MAX_RESTARTS = 3
+		private const val WATCHDOG_DELAY = 15_000L
 	}
 }

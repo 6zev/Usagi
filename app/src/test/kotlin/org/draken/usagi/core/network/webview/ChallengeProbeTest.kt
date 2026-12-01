@@ -56,10 +56,10 @@ class ChallengeProbeTest {
 	}
 
 	@Test
-	fun `a script failure stays pending`() {
+	fun `a script failure never looks solved`() {
 		val probe = parseChallengeProbe("\"-1\"")
-		assertTrue(probe.known)
-		assertTrue(probe.hasChallenge)
+		assertFalse(probe.known)
+		assertFalse(probe.hasToken)
 		assertTrue(probe.isPending)
 	}
 
@@ -68,5 +68,35 @@ class ChallengeProbeTest {
 		val probe = parseChallengeProbe("\"2;oops\"")
 		assertTrue(probe.hasTurnstile)
 		assertNull(probe.turnstileCenter)
+	}
+
+	@Test
+	fun `the challenge page global keeps a rendered wall pending`() {
+		val probe = parseChallengeProbe("\"8;;0;complete\"")
+		assertTrue(probe.hasChlOpt)
+		assertFalse(probe.hasChallenge)
+		assertTrue(probe.isPending)
+		assertEquals(0, probe.bodyTextLength)
+		assertEquals("complete", probe.readyState)
+	}
+
+	@Test
+	fun `the challenge platform script alone does not keep a healthy page pending`() {
+		val probe = parseChallengeProbe("\"16;;1842;complete\"")
+		assertTrue(probe.hasChallengePlatform)
+		assertFalse(probe.isPending)
+		assertEquals(1842, probe.bodyTextLength)
+	}
+
+	@Test
+	fun `a managed challenge reports its text length and ready state`() {
+		val probe = parseChallengeProbe("\"11;60,240;134;interactive\"")
+		assertTrue(probe.hasChallenge)
+		assertTrue(probe.hasTurnstile)
+		assertTrue(probe.hasChlOpt)
+		assertTrue(probe.isPending)
+		assertEquals(60 to 240, probe.turnstileCenter)
+		assertEquals(134, probe.bodyTextLength)
+		assertEquals("interactive", probe.readyState)
 	}
 }

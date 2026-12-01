@@ -13,6 +13,7 @@ import org.draken.usagi.core.network.CommonHeaders
 import org.draken.usagi.core.network.proxy.ProxyProvider
 import org.draken.usagi.core.network.webview.adblock.AdBlock
 import org.draken.usagi.core.parser.MangaParserRepository
+import org.draken.usagi.core.prefs.AppSettings
 import org.draken.usagi.core.parser.MangaRepository
 import org.draken.usagi.core.ui.BaseActivity
 import org.draken.usagi.core.util.ext.configureForParser
@@ -34,6 +35,17 @@ abstract class BaseBrowserActivity :
 
 	@Inject
 	lateinit var adBlock: AdBlock
+
+	@Inject
+	lateinit var settings: AppSettings
+
+	/**
+	 * OkHttp already skips certificate verification when the user enabled the escape hatch, so the
+	 * browser surfaces in this activity must follow the same setting instead of dead-ending on a
+	 * certificate the app was told to ignore.
+	 */
+	protected val sslBypassEnabled: Boolean
+		get() = settings.isSSLBypassEnabled
 
 	private lateinit var onBackPressedCallback: WebViewBackPressedCallback
 

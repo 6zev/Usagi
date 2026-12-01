@@ -24,6 +24,16 @@ object ExtensionActivityTracker {
 
 	private val resumed = AtomicReference<WeakReference<Activity>?>(null)
 
+	/**
+	 * The Activity that is currently resumed, shared with every consumer that needs a real window
+	 * (extension overlays, and the headless challenge WebView that has to be attached to render).
+	 */
+	fun current(): Activity? =
+		resumed
+			.get()
+			?.get()
+			?.takeUnless { it.isFinishing || it.isDestroyed }
+
 	fun install(application: Application) {
 		System.getProperties()[PROPERTY] = resumed
 		application.registerActivityLifecycleCallbacks(

@@ -22,6 +22,8 @@ import org.draken.usagi.core.network.CommonHeaders
 import org.draken.usagi.core.network.cookies.MutableCookieJar
 import org.draken.usagi.core.network.proxy.ProxyProvider
 import org.draken.usagi.core.parser.MangaParserRepository
+import org.draken.usagi.core.parser.external.ExtensionActivityTracker
+import org.draken.usagi.core.prefs.AppSettings
 import org.draken.usagi.core.parser.MangaRepository
 import org.draken.usagi.core.util.ext.configureForParser
 import org.draken.usagi.core.util.ext.printStackTraceDebug
@@ -41,6 +43,7 @@ class WebViewExecutor
 		@ApplicationContext private val context: Context,
 		private val proxyProvider: ProxyProvider,
 		private val cookieJar: MutableCookieJar,
+		private val settings: AppSettings,
 		private val mangaRepositoryFactoryProvider: Provider<MangaRepository.Factory>,
 	) {
 		private var webViewCached: WeakReference<WebView>? = null
@@ -97,6 +100,7 @@ class WebViewExecutor
 			timeout: Long,
 		): Boolean =
 			mutex.withLock {
+				CloudFlareLog.d("headless challenge for ${exception.url} (timeout=${timeout}ms, ua=${exception.requestHeaders["User-Agent"]?.take(24)})")
 				runCatchingCancellable {
 					withContext(Dispatchers.Main.immediate) {
 						val webView = obtainWebView()
@@ -105,17 +109,20 @@ class WebViewExecutor
 							userAgent?.let {
 								webView.settings.userAgentString = it
 							}
-							withTimeoutOrNull(timeout) {
+							val solved = withTimeoutOrNull(timeout) {
 								suspendCancellableCoroutine<Unit> { cont ->
 									webView.webViewClient =
 										CaptchaContinuationClient(
 											cookieJar = cookieJar,
 											targetUrl = exception.url,
 											continuation = cont,
+											sslBypassEnabled = settings.isSSLBypassEnabled,
 										)
 									webView.loadUrl(exception.url, exception.requestHeaders.toMap())
 								}
 							} != null
+							CloudFlareLog.d("headless challenge result=$solved for ${exception.url}")
+							solved
 						} finally {
 							webView.reset()
 						}
@@ -139,6 +146,7 @@ class WebViewExecutor
 					it.settings.useWideViewPort = false
 					it.settings.loadWithOverviewMode = false
 					it.layoutOffscreen()
+					it.attachForRendering()
 					webViewCached = WeakReference(it)
 					proxyProvider.applyWebViewConfig()
 					it.onResume()
@@ -159,6 +167,59 @@ class WebViewExecutor
 			settings.userAgentString = defaultUserAgent
 			loadDataWithBaseURL(null, " ", "text/html", null, null)
 			clearHistory()
+			detachFromRendering()
+		}
+
+		/**
+		 * Chromium only produces frames for a WebView that is part of a window, and `requestAnimationFrame`
+		 * never fires without frames. Cloudflare's managed challenge batches its whole fingerprint through
+		 * rAF, so a detached view stalls on the spinner until the resolve times out.
+		 *
+		 * The view is inserted as the *first* child of the Activity content, so the real UI is drawn on
+		 * top of it and keeps receiving every touch; it is transparent enough to be invisible and is
+		 * detached again as soon as the challenge is over.
+		 */
+		@MainThread
+		private fun WebView.attachForRendering() {
+			if (parent != null) return
+			val activity = ExtensionActivityTracker.current() ?: run {
+				CloudFlareLog.d("no resumed activity, challenge WebView stays detached (rAF disabled)")
+				return
+			}
+			val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+			runCatching {
+				alpha = RENDER_ALPHA
+				isFocusable = false
+				isFocusableInTouchMode = false
+				root.addView(
+					this,
+					0,
+					ViewGroup.LayoutParams(
+						ViewGroup.LayoutParams.MATCH_PARENT,
+						ViewGroup.LayoutParams.MATCH_PARENT,
+					),
+				)
+				CloudFlareLog.d("challenge WebView attached to ${activity.javaClass.simpleName}")
+			}.onFailure {
+				it.printStackTraceDebug()
+				detachFromRendering()
+			}
+		}
+
+		@MainThread
+		private fun WebView.detachFromRendering() {
+			val host = parent as? ViewGroup
+			runCatching { host?.removeView(this) }
+				.onFailure { it.printStackTraceDebug() }
+			if (host != null) CloudFlareLog.d("challenge WebView detached")
+			alpha = 1f
+			isFocusable = true
+			isFocusableInTouchMode = true
+		}
+
+		private companion object {
+			/** Low enough to be invisible, non-zero because a fully transparent view is never drawn. */
+			private const val RENDER_ALPHA = 0.02f
 		}
 	}
 
