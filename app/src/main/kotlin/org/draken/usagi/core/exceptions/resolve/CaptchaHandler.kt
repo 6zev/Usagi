@@ -45,6 +45,7 @@ import org.draken.usagi.core.model.UnknownMangaSource
 import org.draken.usagi.core.model.getTitle
 import org.draken.usagi.core.model.isNsfw
 import org.draken.usagi.core.nav.AppRouter
+import org.draken.usagi.core.network.webview.CloudFlareLog
 import org.draken.usagi.core.network.webview.WebViewExecutor
 import org.draken.usagi.core.parser.favicon.faviconUri
 import org.draken.usagi.core.prefs.SourceSettings
@@ -118,8 +119,12 @@ class CaptchaHandler
 				if (source == UnknownMangaSource) {
 					return@withContext false
 				}
-				if (exception != null && webViewExecutor.tryResolveCaptcha(exception, RESOLVE_TIMEOUT)) {
-					return@withContext true
+				if (exception != null) {
+					val resolved = webViewExecutor.tryResolveCaptcha(exception, RESOLVE_TIMEOUT)
+					CloudFlareLog.w("headless resolve=$resolved for ${exception.url} (source=${source.name})")
+					if (resolved) {
+						return@withContext true
+					}
 				}
 				mutex.withLock {
 					var removedException: CloudFlareProtectedException? = null

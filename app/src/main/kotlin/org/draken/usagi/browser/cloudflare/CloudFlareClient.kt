@@ -146,6 +146,15 @@ class CloudFlareClient(
 
 	fun isPassed(): Boolean = passed
 
+	/**
+	 * The page looked solved but the site still refuses the app's own requests. Drop the verdict and
+	 * keep watching instead of closing the screen on a pass that changes nothing.
+	 */
+	fun rejectPass() {
+		passed = false
+		lastWebView?.let { scheduleRecheck(it) }
+	}
+
 	private fun checkClearance(url: String?) {
 		if (clearanceChanged()) {
 			CloudFlareLog.d("clearance appeared on page start, passing")

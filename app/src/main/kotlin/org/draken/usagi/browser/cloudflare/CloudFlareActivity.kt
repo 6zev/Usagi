@@ -14,15 +14,20 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.draken.usagi.R
 import org.draken.usagi.browser.BaseBrowserActivity
 import org.draken.usagi.core.exceptions.CloudFlareProtectedException
 import org.draken.usagi.core.exceptions.resolve.CaptchaHandler
 import org.draken.usagi.core.model.MangaSource
 import org.draken.usagi.core.nav.AppRouter
+import org.draken.usagi.core.network.CommonHeaders
+import org.draken.usagi.core.network.MangaHttpClient
 import org.draken.usagi.core.network.cookies.MutableCookieJar
 import org.draken.usagi.core.network.webview.CloudFlareLog
 import org.draken.usagi.core.parser.MangaParserRepository
@@ -32,6 +37,7 @@ import tsuki.model.MangaSource
 import tsuki.network.CloudFlareHelper
 import tsuki.util.ifNullOrEmpty
 import tsuki.util.runCatchingCancellable
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -47,7 +53,23 @@ class CloudFlareActivity :
 	@Inject
 	lateinit var captchaHandler: CaptchaHandler
 
+	@Inject
+	@MangaHttpClient
+	lateinit var httpClient: OkHttpClient
+
 	private lateinit var cfClient: CloudFlareClient
+	private var challengeRepository: MangaParserRepository? = null
+	private var challengeSource: tsuki.model.MangaSource? = null
+	private var verifying = false
+	private var verifyFailures = 0
+
+	/** Verification must never make the screen hang; the app's client is allowed 60s. */
+	private val verifyClient by lazy {
+		httpClient
+			.newBuilder()
+			.callTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+			.build()
+	}
 
 	override fun onCreate2(
 		savedInstanceState: Bundle?,
@@ -60,6 +82,8 @@ class CloudFlareActivity :
 			finishAfterTransition()
 			return
 		}
+		challengeRepository = repository
+		challengeSource = source
 		CloudFlareLog.d("challenge screen for $url (sslBypass=$sslBypassEnabled)")
 		cfClient = CloudFlareClient(cookieJar, this, adBlock, url, sslBypassEnabled)
 		viewBinding.webView.webViewClient = cfClient
@@ -128,11 +152,32 @@ class CloudFlareActivity :
 			).show()
 	}
 
+	/**
+	 * A challenge page turning clean is not proof that the site accepted us: the cookie can be stale,
+	 * scoped elsewhere, or still unusable for the app's own TLS stack. Ask the same client the source
+	 * will use, and only then report success.
+	 */
 	override fun onCheckPassed() {
-		pendingResult = RESULT_OK
-		runCatching { CookieManager.getInstance().flush() }
-			.onFailure { it.printStackTraceDebug() }
+		if (verifying) return
+		verifying = true
 		lifecycleScope.launch {
+			val cleared = verifyCleared()
+			verifying = false
+			if (!cleared) {
+				verifyFailures++
+				CloudFlareLog.w("challenge looked solved but the request is still blocked (attempt $verifyFailures)")
+				cfClient.rejectPass()
+				if (verifyFailures >= MAX_VERIFY_FAILURES) {
+					CloudFlareLog.w("giving up: the site keeps refusing this session")
+					finishAfterTransition()
+				} else if (!cfClient.hasClearance()) {
+					restartCheck()
+				}
+				return@launch
+			}
+			pendingResult = RESULT_OK
+			runCatching { CookieManager.getInstance().flush() }
+				.onFailure { it.printStackTraceDebug() }
 			val source = intent?.getStringExtra(AppRouter.KEY_SOURCE)
 			if (source != null) {
 				runCatchingCancellable {
@@ -144,6 +189,38 @@ class CloudFlareActivity :
 			finishAfterTransition()
 		}
 	}
+
+	/** Repeats the blocked request through the app's client; a wall still answered means "not solved". */
+	private suspend fun verifyCleared(): Boolean =
+		withContext(Dispatchers.IO) {
+			val url = intent?.dataString?.toHttpUrlOrNull() ?: return@withContext true
+			val userAgent =
+				challengeRepository?.getRequestHeaders()?.get(CommonHeaders.USER_AGENT)
+					?: intent?.getStringExtra(AppRouter.KEY_USER_AGENT)
+			val request =
+				runCatching {
+					Request
+						.Builder()
+						.url(url)
+						.apply {
+							userAgent?.let { header(CommonHeaders.USER_AGENT, it) }
+							challengeSource?.let { tag(tsuki.model.MangaSource::class.java, it) }
+						}.build()
+				}.getOrElse {
+					it.printStackTraceDebug()
+					return@withContext true
+				}
+			runCatching {
+				verifyClient.newCall(request).execute().use { response ->
+					val mitigated = response.header("cf-mitigated")
+					val blocked = response.code >= 400 || mitigated != null
+					CloudFlareLog.d("verify ${response.code} mitigated=$mitigated blocked=$blocked url=$url")
+					!blocked
+				}
+			}.onFailure {
+				CloudFlareLog.w("verify failed: ${it.javaClass.simpleName}: ${it.message}")
+			}.getOrDefault(false)
+		}
 
 	override fun onTitleChanged(
 		title: CharSequence,
@@ -224,5 +301,7 @@ class CloudFlareActivity :
 		const val TAG = "CloudFlareActivity"
 		private const val MAX_RESTARTS = 3
 		private const val WATCHDOG_DELAY = 15_000L
+		private const val VERIFY_TIMEOUT_SECONDS = 10L
+		private const val MAX_VERIFY_FAILURES = 2
 	}
 }
