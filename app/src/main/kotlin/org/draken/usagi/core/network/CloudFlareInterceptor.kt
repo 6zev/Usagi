@@ -138,7 +138,9 @@ class CloudFlareInterceptor
 									method = request.method,
 									requestHeaders = request.headers.toMap(),
 									body = request.bodyBytes(),
-									userAgent = request.header(CommonHeaders.USER_AGENT),
+									userAgent =
+										request.header(CommonHeaders.USER_AGENT)
+											?: webViewExecutorProvider.get().userAgentFor(request.tag(MangaSource::class.java)),
 									timeout = FALLBACK_TIMEOUT_MS,
 								)
 						}

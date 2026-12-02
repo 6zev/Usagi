@@ -104,6 +104,7 @@ interface NetworkModule {
 				.newBuilder()
 				.apply {
 					addNetworkInterceptor(CacheLimitInterceptor())
+					addNetworkInterceptor(CookieDiagnosticsInterceptor())
 					addInterceptor(commonHeadersInterceptor)
 				}.build()
 	}

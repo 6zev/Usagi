@@ -154,6 +154,12 @@ class WebViewExecutor
 				}
 			}
 
+		/**
+		 * The user agent OkHttp will send for this source. The WebView must use the very same string:
+		 * a clearance is bound to the client that earned it, user agent included.
+		 */
+		fun userAgentFor(source: MangaSource?): String? = source?.getUserAgent() ?: defaultUserAgent
+
 		/** Drops the page the transport keeps loaded, so the next fetch starts from a clean WebView. */
 		suspend fun releaseTransportPage() {
 			mutex.withLock {
