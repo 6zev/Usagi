@@ -86,10 +86,9 @@ class CloudFlareInterceptor
 			if (isBinaryRequest(request)) return null
 			val host = request.url.host
 			if ((fallbackFailures[host] ?: 0) >= MAX_FALLBACK_FAILURES) return null
-			if (!hasClearance(request)) {
-				CloudFlareLog.d("no clearance for $host yet, fallback skipped")
-				return null
-			}
+			// No clearance required: the transport's first navigation is what earns it, and a host
+			// without one can never be served by OkHttp alone.
+			CloudFlareLog.d("fallback engaged for $host (clearance=${hasClearance(request)})")
 			val fetched =
 				runCatching {
 					runBlocking {
@@ -98,6 +97,9 @@ class CloudFlareInterceptor
 								.get()
 								.fetchThroughWebView(
 									url = request.url.toString(),
+									method = request.method,
+									requestHeaders = request.headers.toMap(),
+									body = request.bodyBytes(),
 									userAgent = request.header(CommonHeaders.USER_AGENT),
 									timeout = FALLBACK_TIMEOUT_MS,
 								)
@@ -127,6 +129,16 @@ class CloudFlareInterceptor
 				.body(fetched.body.toResponseBody(mediaType))
 				.build()
 		}
+
+		private fun Request.bodyBytes(): ByteArray? =
+			runCatching {
+				body?.let { body ->
+					okio.Buffer().use { buffer ->
+						body.writeTo(buffer)
+						buffer.readByteArray()
+					}
+				}
+			}.getOrNull()
 
 		private fun isBinaryRequest(request: Request): Boolean {
 			val accept = request.header("Accept").orEmpty().lowercase()

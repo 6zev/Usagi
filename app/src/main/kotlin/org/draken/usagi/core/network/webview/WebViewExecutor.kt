@@ -54,6 +54,12 @@ class WebViewExecutor
 		private val mangaRepositoryFactoryProvider: Provider<MangaRepository.Factory>,
 	) {
 		private var webViewCached: WeakReference<WebView>? = null
+
+		/** Origin whose document the transport currently has loaded; reused to avoid a reload per call. */
+		private var loadedOrigin: String? = null
+
+		/** Origins where an in-page fetch is refused, so later GETs skip straight to a navigation. */
+		private val navigationOnlyOrigins = mutableSetOf<String>()
 		private val mutex = Mutex()
 		private val challengeCoordinator = HostChallengeCoordinator()
 
@@ -93,60 +99,127 @@ class WebViewExecutor
 			}
 
 		/**
-		 * Loads a page in the challenge WebView and returns the document it rendered.
+		 * Fetches a URL through the challenge WebView, on behalf of the app's HTTP stack.
 		 *
-		 * Cloudflare challenges a fetch/XHR from a document that was not itself loaded over the
-		 * network, but it happily serves a **navigation** that carries the solved session. A device log
-		 * confirmed exactly that: the same URL answered 403 to an in-page XHR and 200 to a normal load.
-		 * So the replay is a real navigation, and the rendered document is handed back as the body.
+		 * Cloudflare refuses a request that comes from a document which was never loaded over the
+		 * network, so the WebView first loads the site's own origin (which also solves any challenge)
+		 * and then performs the request from inside that real document. Plain GETs that the in-page
+		 * fetch cannot satisfy are re-read through a navigation, which is always served.
 		 */
 		suspend fun fetchThroughWebView(
 			url: String,
+			method: String,
+			requestHeaders: Map<String, String>,
+			body: ByteArray?,
 			userAgent: String?,
 			timeout: Long,
 		): WebViewResponse? =
 			mutex.withLock {
 				withContext(Dispatchers.Main.immediate) {
 					val webView = obtainWebView()
+					val origin = url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" } ?: return@withContext null
 					try {
 						userAgent?.takeIf { it.isNotBlank() }?.let { webView.settings.userAgentString = it }
-						CloudFlareLog.d("webview fetch start: $url")
-						val raw =
-							try {
-								withTimeoutOrNull(timeout) {
-									suspendCoroutine<String?> { cont ->
-										webView.webViewClient =
-											object : WebViewClient() {
-												private var resumed = false
-
-												override fun onPageFinished(
-													view: WebView,
-													pageUrl: String,
-												) {
-													if (resumed) return
-													resumed = true
-													view.evaluateJavascript(READ_DOCUMENT_SCRIPT) { result ->
-														cont.resume(result)
-													}
-												}
-											}
-										webView.loadUrl(url)
-									}
+						CloudFlareLog.d("webview fetch start: $method $url")
+						if (loadedOrigin != origin) {
+							awaitPage(webView, origin, timeout)
+							loadedOrigin = origin
+						}
+						val isGet = method.equals("GET", ignoreCase = true)
+						val fetched =
+							if (navigationOnlyOrigins.contains(origin)) {
+								if (isGet) loadDocument(webView, url, timeout) else null
+							} else {
+								val inPage = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
+								if (inPage != null && inPage.status in 200..299 && !looksLikeChallenge(inPage.body)) {
+									inPage
+								} else if (isGet) {
+									CloudFlareLog.d("in-page fetch refused for $url, reading it by navigation")
+									navigationOnlyOrigins.add(origin)
+									loadDocument(webView, url, timeout)
+								} else {
+									null
 								}
-							} catch (e: kotlinx.coroutines.CancellationException) {
-								throw e
-							} catch (e: Exception) {
-								CloudFlareLog.w("webview fetch error: ${e.javaClass.simpleName}: ${e.message}")
-								null
 							}
-						val body = unquoteJson(raw)
-						CloudFlareLog.d("webview fetch result: ${body?.length} chars for $url")
-						body?.takeIf { it.isNotBlank() }?.let { WebViewResponse(status = 200, contentType = null, body = it) }
-					} finally {
+						CloudFlareLog.d("webview fetch result: ${fetched?.status}/${fetched?.body?.length} for $url")
+						fetched
+					} catch (e: kotlinx.coroutines.CancellationException) {
+						throw e
+					} catch (e: Exception) {
+						CloudFlareLog.w("webview fetch error: ${e.javaClass.simpleName}: ${e.message}")
 						webView.reset()
+						loadedOrigin = null
+						null
 					}
 				}
 			}
+
+		/** Drops the page the transport keeps loaded, so the next fetch starts from a clean WebView. */
+		suspend fun releaseTransportPage() {
+			mutex.withLock {
+				withContext(Dispatchers.Main.immediate) {
+					loadedOrigin = null
+					webViewCached?.get()?.reset()
+				}
+			}
+		}
+
+		private suspend fun awaitPage(
+			webView: WebView,
+			url: String,
+			timeout: Long,
+		) {
+			withTimeoutOrNull(timeout) {
+				suspendCoroutine<Unit> { cont ->
+					var done = false
+					webView.webViewClient =
+						object : WebViewClient() {
+							override fun onPageFinished(
+								view: WebView,
+								pageUrl: String,
+							) {
+								if (done) return
+								done = true
+								cont.resume(Unit)
+							}
+						}
+					webView.loadUrl(url)
+				}
+			}
+		}
+
+		private suspend fun evaluate(
+			webView: WebView,
+			script: String,
+			timeout: Long,
+		): String? =
+			withTimeoutOrNull(timeout) {
+				suspendCoroutine<String?> { cont ->
+					webView.evaluateJavascript(script) { cont.resume(it) }
+				}
+			}
+
+		private suspend fun loadDocument(
+			webView: WebView,
+			url: String,
+			timeout: Long,
+		): WebViewResponse? {
+			awaitPage(webView, url, timeout)
+			val body = unquoteJson(evaluate(webView, READ_DOCUMENT_SCRIPT, timeout))
+			return body?.takeIf { it.isNotBlank() }?.let { WebViewResponse(200, null, it) }
+		}
+
+		private suspend fun runInPageFetch(
+			webView: WebView,
+			url: String,
+			method: String,
+			requestHeaders: Map<String, String>,
+			body: ByteArray?,
+			timeout: Long,
+		): WebViewResponse? {
+			val script = fetchScript(url, method, requestHeaders, body)
+			return parseFetchPayload(evaluate(webView, script, timeout))
+		}
 
 		suspend fun tryResolveCaptcha(
 			exception: CloudFlareException,
@@ -225,6 +298,7 @@ class WebViewExecutor
 
 		@MainThread
 		private fun WebView.reset() {
+			loadedOrigin = null
 			stopLoading()
 			webViewClient = WebViewClient()
 			settings.userAgentString = defaultUserAgent
@@ -279,6 +353,68 @@ class WebViewExecutor
 			isFocusable = true
 			isFocusableInTouchMode = true
 		}
+
+		private fun escapeJs(value: String): String =
+			value
+				.replace("\\", "\\\\")
+				.replace("'", "\\'")
+				.replace("\n", "\\n")
+				.replace("\r", "\\r")
+
+		private fun fetchScript(
+			url: String,
+			method: String,
+			requestHeaders: Map<String, String>,
+			body: ByteArray?,
+		): String {
+			val headerPairs =
+				requestHeaders.entries.joinToString(",") {
+					"['${escapeJs(it.key)}','${escapeJs(it.value)}']"
+				}
+			val bodyLiteral =
+				body
+					?.takeIf { it.isNotEmpty() }
+					?.let { "'" + android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) + "'" }
+					?.let { "atob($it)" }
+					?: "null"
+			return """
+				(function () {
+					try {
+						var x = new XMLHttpRequest();
+						x.open('${escapeJs(method)}', '${escapeJs(url)}', false);
+						x.withCredentials = true;
+						[$headerPairs].forEach(function (h) {
+							try { x.setRequestHeader(h[0], h[1]); } catch (e) { }
+						});
+						x.send($bodyLiteral);
+						var text = x.responseText || '';
+						var encoded = btoa(unescape(encodeURIComponent(text)));
+						return x.status + '|' + (x.getResponseHeader('Content-Type') || '') + '|' + encoded;
+					} catch (e) {
+						return '0||';
+					}
+				})()
+			"""
+		}
+
+		private fun parseFetchPayload(raw: String?): WebViewResponse? {
+			val value = unquoteJson(raw) ?: return null
+			val parts = value.split('|', limit = 3)
+			if (parts.size < 3) return null
+			val status = parts[0].trim().toIntOrNull() ?: return null
+			if (status <= 0) return null
+			val bytes =
+				runCatching { android.util.Base64.decode(parts[2], android.util.Base64.DEFAULT) }
+					.getOrNull() ?: return null
+			return WebViewResponse(
+				status = status,
+				contentType = parts[1].trim().takeUnless { it.isEmpty() },
+				body = String(bytes, Charsets.UTF_8),
+			)
+		}
+
+		private fun looksLikeChallenge(body: String): Boolean =
+			body.contains("__cf_chl_opt") || body.contains("Just a moment", ignoreCase = true)
 
 		/** `evaluateJavascript` hands back a JSON string; this undoes the escaping. */
 		private fun unquoteJson(raw: String?): String? {
