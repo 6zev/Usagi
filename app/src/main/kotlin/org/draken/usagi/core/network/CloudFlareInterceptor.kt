@@ -23,6 +23,7 @@ import javax.inject.Singleton
 
 private const val CF_MITIGATED = "cf-mitigated"
 private const val FALLBACK_TIMEOUT_MS = 15_000L
+private const val SOLVE_TIMEOUT_MS = 20_000L
 private const val MAX_FALLBACK_FAILURES = 3
 private const val MAX_FALLBACK_BODY = 4_000_000
 private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp")
@@ -68,6 +69,15 @@ class CloudFlareInterceptor
 			// A clearance earned by the WebView is bound to that client, so OkHttp can still be refused
 			// while the same URL loads fine in the page. Replay it there before giving up.
 			tryWebViewFallback(request)?.let { return it }
+			// Nothing could be replayed: solve the challenge for this host in the WebView (which taps
+			// the Turnstile widget when it asks for a click) and give the original request one retry.
+			if (solveForHost(request)) {
+				val retried = chain.proceed(request)
+				if (!isChallenged(retried)) {
+					return retried
+				}
+				retried.closeQuietly()
+			}
 			throw CloudFlareProtectedException(
 				url = request.url.toString(),
 				source = request.tag(MangaSource::class.java),
@@ -75,13 +85,41 @@ class CloudFlareInterceptor
 			)
 		}
 
+		private fun isChallenged(response: Response): Boolean {
+			val mitigated = response.header(CF_MITIGATED)
+			return response.code == 403 ||
+				mitigated.equals("challenge", ignoreCase = true) ||
+				mitigated.equals("managed", ignoreCase = true)
+		}
+
+		/** Runs the challenge solver for the request's host; the solver clicks a Turnstile when needed. */
+		private fun solveForHost(request: Request): Boolean =
+			runCatching {
+				val source = request.tag(MangaSource::class.java) ?: return false
+				val exception =
+					CloudFlareProtectedException(
+						url = request.url.toString(),
+						source = source,
+						headers = request.headers,
+					)
+				runBlocking {
+					webViewExecutorProvider.get().tryResolveCaptcha(exception, SOLVE_TIMEOUT_MS)
+				}
+			}.onFailure {
+				CloudFlareLog.w("solve failed: ${it.javaClass.simpleName}: ${it.message}")
+			}.getOrDefault(false)
+
 		private fun hasClearance(request: Request): Boolean =
 			runCatching {
 				CloudFlareHelper.getClearanceCookie(cookieJar, request.url.toString()) != null
 			}.getOrDefault(false)
 
 		private fun tryWebViewFallback(request: Request): Response? {
-			if (!request.method.equals("GET", ignoreCase = true)) return null
+			if (!request.method.equals("GET", ignoreCase = true) &&
+				!request.method.equals("POST", ignoreCase = true)
+			) {
+				return null
+			}
 			// The replay decodes the body as text, so binary fetches must keep using OkHttp.
 			if (isBinaryRequest(request)) return null
 			val host = request.url.host
@@ -102,7 +140,7 @@ class CloudFlareInterceptor
 									body = request.bodyBytes(),
 									userAgent = request.header(CommonHeaders.USER_AGENT),
 									timeout = FALLBACK_TIMEOUT_MS,
-									allowNavigation = isDocumentRequest(request),
+									allowNavigation = isDocumentRequest(request) && request.method == "GET",
 								)
 						}
 					}

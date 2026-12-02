@@ -279,7 +279,7 @@ class ExceptionResolver private constructor(
 
 	companion object {
 		/** The dialogue appears if nothing happens by then, so the silent attempt must not drag. */
-		private const val AUTO_RESOLVE_TIMEOUT = 15_000L
+		private const val AUTO_RESOLVE_TIMEOUT = 10_000L
 
 		@StringRes
 		fun getResolveStringId(e: Throwable) =
