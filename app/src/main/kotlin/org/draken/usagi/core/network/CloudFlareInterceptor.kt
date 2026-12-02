@@ -102,6 +102,7 @@ class CloudFlareInterceptor
 									body = request.bodyBytes(),
 									userAgent = request.header(CommonHeaders.USER_AGENT),
 									timeout = FALLBACK_TIMEOUT_MS,
+									allowNavigation = isDocumentRequest(request),
 								)
 						}
 					}
@@ -140,6 +141,14 @@ class CloudFlareInterceptor
 				}
 			}.getOrNull()
 
+		/** Pages can be re-read by navigation; JSON/API answers cannot, they would come back as HTML. */
+		private fun isDocumentRequest(request: Request): Boolean {
+			val accept = request.header("Accept").orEmpty().lowercase()
+			if (accept.isNotEmpty()) return accept.contains("text/html") || accept.contains("xhtml")
+			val path = request.url.encodedPath.lowercase()
+			return !path.contains("/api/") && !path.endsWith(".json")
+		}
+
 		private fun isBinaryRequest(request: Request): Boolean {
 			val accept = request.header("Accept").orEmpty().lowercase()
 			if (accept.contains("image/")) return true
@@ -147,8 +156,7 @@ class CloudFlareInterceptor
 			return IMAGE_EXTENSIONS.any { path.endsWith(it) }
 		}
 
-		private fun looksLikeChallenge(body: String): Boolean =
-			body.contains("__cf_chl_opt") || body.contains("Just a moment", ignoreCase = true)
+		private fun looksLikeChallenge(body: String): Boolean = body.contains("__cf_chl_opt") || body.contains("Just a moment", ignoreCase = true)
 
 		private fun Response.closeQuietly() {
 			try {

@@ -77,7 +77,10 @@ class CaptchaHandler
 		private val mutex = Mutex()
 
 		@CheckResult
-		suspend fun handle(exception: CloudFlareException): Boolean = handleException(exception.source, exception, true)
+		suspend fun handle(
+			exception: CloudFlareException,
+			timeout: Long = RESOLVE_TIMEOUT,
+		): Boolean = handleException(exception.source, exception, true, timeout)
 
 		suspend fun discard(source: MangaSource) {
 			handleException(source, null, true)
@@ -114,13 +117,14 @@ class CaptchaHandler
 			source: MangaSource,
 			exception: CloudFlareException?,
 			notify: Boolean,
+			timeout: Long = RESOLVE_TIMEOUT,
 		): Boolean =
 			withContext(Dispatchers.Default) {
 				if (source == UnknownMangaSource) {
 					return@withContext false
 				}
 				if (exception != null) {
-					val resolved = webViewExecutor.tryResolveCaptcha(exception, RESOLVE_TIMEOUT)
+					val resolved = webViewExecutor.tryResolveCaptcha(exception, timeout)
 					CloudFlareLog.w("headless resolve=$resolved for ${exception.url} (source=${source.name})")
 					if (resolved) {
 						return@withContext true

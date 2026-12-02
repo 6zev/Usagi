@@ -22,9 +22,9 @@ import org.draken.usagi.core.network.CommonHeaders
 import org.draken.usagi.core.network.cookies.MutableCookieJar
 import org.draken.usagi.core.network.proxy.ProxyProvider
 import org.draken.usagi.core.parser.MangaParserRepository
+import org.draken.usagi.core.parser.MangaRepository
 import org.draken.usagi.core.parser.external.ExtensionActivityTracker
 import org.draken.usagi.core.prefs.AppSettings
-import org.draken.usagi.core.parser.MangaRepository
 import org.draken.usagi.core.util.ext.configureForParser
 import org.draken.usagi.core.util.ext.printStackTraceDebug
 import tsuki.model.MangaSource
@@ -113,6 +113,8 @@ class WebViewExecutor
 			body: ByteArray?,
 			userAgent: String?,
 			timeout: Long,
+			/** Reading the URL by navigation only makes sense for pages: an API path would come back as HTML. */
+			allowNavigation: Boolean,
 		): WebViewResponse? =
 			mutex.withLock {
 				withContext(Dispatchers.Main.immediate) {
@@ -128,12 +130,12 @@ class WebViewExecutor
 						val isGet = method.equals("GET", ignoreCase = true)
 						val fetched =
 							if (navigationOnlyOrigins.contains(origin)) {
-								if (isGet) loadDocument(webView, url, timeout) else null
+								if (isGet && allowNavigation) loadDocument(webView, url, timeout) else null
 							} else {
 								val inPage = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
 								if (inPage != null && inPage.status in 200..299 && !looksLikeChallenge(inPage.body)) {
 									inPage
-								} else if (isGet) {
+								} else if (isGet && allowNavigation) {
 									CloudFlareLog.d("in-page fetch refused for $url, reading it by navigation")
 									navigationOnlyOrigins.add(origin)
 									loadDocument(webView, url, timeout)
@@ -245,18 +247,19 @@ class WebViewExecutor
 							userAgent?.let {
 								webView.settings.userAgentString = it
 							}
-							val solved = withTimeoutOrNull(timeout) {
-								suspendCancellableCoroutine<Unit> { cont ->
-									webView.webViewClient =
-										CaptchaContinuationClient(
-											cookieJar = cookieJar,
-											targetUrl = exception.url,
-											continuation = cont,
-											sslBypassEnabled = settings.isSSLBypassEnabled,
-										)
-									webView.loadUrl(exception.url, exception.requestHeaders.toMap())
-								}
-							} != null
+							val solved =
+								withTimeoutOrNull(timeout) {
+									suspendCancellableCoroutine<Unit> { cont ->
+										webView.webViewClient =
+											CaptchaContinuationClient(
+												cookieJar = cookieJar,
+												targetUrl = exception.url,
+												continuation = cont,
+												sslBypassEnabled = settings.isSSLBypassEnabled,
+											)
+										webView.loadUrl(exception.url, exception.requestHeaders.toMap())
+									}
+								} != null
 							CloudFlareLog.d("headless challenge result=$solved for ${exception.url}")
 							solved
 						} finally {
@@ -319,10 +322,11 @@ class WebViewExecutor
 		@MainThread
 		private fun WebView.attachForRendering() {
 			if (parent != null) return
-			val activity = ExtensionActivityTracker.current() ?: run {
-				CloudFlareLog.d("no resumed activity, challenge WebView stays detached (rAF disabled)")
-				return
-			}
+			val activity =
+				ExtensionActivityTracker.current() ?: run {
+					CloudFlareLog.d("no resumed activity, challenge WebView stays detached (rAF disabled)")
+					return
+				}
 			val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
 			runCatching {
 				alpha = RENDER_ALPHA
@@ -413,8 +417,7 @@ class WebViewExecutor
 			)
 		}
 
-		private fun looksLikeChallenge(body: String): Boolean =
-			body.contains("__cf_chl_opt") || body.contains("Just a moment", ignoreCase = true)
+		private fun looksLikeChallenge(body: String): Boolean = body.contains("__cf_chl_opt") || body.contains("Just a moment", ignoreCase = true)
 
 		/** `evaluateJavascript` hands back a JSON string; this undoes the escaping. */
 		private fun unquoteJson(raw: String?): String? {

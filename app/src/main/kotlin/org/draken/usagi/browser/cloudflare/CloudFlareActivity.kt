@@ -3,9 +3,9 @@ package org.draken.usagi.browser.cloudflare
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.webkit.CookieManager
 import android.view.Menu
 import android.view.MenuItem
+import android.webkit.CookieManager
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.core.view.isInvisible
 import androidx.lifecycle.lifecycleScope

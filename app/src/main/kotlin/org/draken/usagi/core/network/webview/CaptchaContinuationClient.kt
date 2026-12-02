@@ -185,14 +185,19 @@ class CaptchaContinuationClient(
 		val action = evaluateChallenge(state)
 		CloudFlareLog.d("headless probe=$result action=$action url=$pageUrl clean=$cleanProbes")
 		when (action) {
-			ChallengeAction.PASS -> resumeContinuation(webView)
+			ChallengeAction.PASS -> {
+				resumeContinuation(webView)
+			}
+
 			ChallengeAction.CLICK -> {
 				probe.turnstileCenter?.let { clickAt(webView, it) }
 				turnstileClicks++
 				scheduleCheck(webView)
 			}
 
-			ChallengeAction.WAIT -> scheduleCheck(webView)
+			ChallengeAction.WAIT -> {
+				scheduleCheck(webView)
+			}
 		}
 	}
 

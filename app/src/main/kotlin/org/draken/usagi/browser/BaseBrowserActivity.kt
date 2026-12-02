@@ -13,8 +13,8 @@ import org.draken.usagi.core.network.CommonHeaders
 import org.draken.usagi.core.network.proxy.ProxyProvider
 import org.draken.usagi.core.network.webview.adblock.AdBlock
 import org.draken.usagi.core.parser.MangaParserRepository
-import org.draken.usagi.core.prefs.AppSettings
 import org.draken.usagi.core.parser.MangaRepository
+import org.draken.usagi.core.prefs.AppSettings
 import org.draken.usagi.core.ui.BaseActivity
 import org.draken.usagi.core.util.ext.configureForParser
 import org.draken.usagi.core.util.ext.consumeAll

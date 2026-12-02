@@ -17,12 +17,14 @@ import org.draken.usagi.R
 import org.draken.usagi.browser.BrowserActivity
 import org.draken.usagi.browser.cloudflare.CloudFlareActivity
 import org.draken.usagi.core.exceptions.CloudFlareProtectedException
+import org.draken.usagi.core.exceptions.resolve.CaptchaHandler
 import org.draken.usagi.core.exceptions.EmptyMangaException
 import org.draken.usagi.core.exceptions.InteractiveActionRequiredException
 import org.draken.usagi.core.exceptions.ProxyConfigException
 import org.draken.usagi.core.exceptions.UnsupportedSourceException
 import org.draken.usagi.core.nav.AppRouter
 import org.draken.usagi.core.nav.router
+import org.draken.usagi.core.network.webview.CloudFlareLog
 import org.draken.usagi.core.prefs.AppSettings
 import org.draken.usagi.core.ui.dialog.buildAlertDialog
 import org.draken.usagi.core.util.ext.isHttpUrl
@@ -47,6 +49,7 @@ class ExceptionResolver private constructor(
 	private val host: Host,
 	private val settings: AppSettings,
 	private val scrobblerAuthHelperProvider: Provider<ScrobblerAuthHelper>,
+	private val captchaHandlerProvider: Provider<CaptchaHandler>,
 ) {
 	private val continuations = MutableScatterMap<String, Continuation<Boolean>>(1)
 
@@ -75,7 +78,17 @@ class ExceptionResolver private constructor(
 			.async {
 				when (e) {
 					is CloudFlareProtectedException -> {
-						resolveCF(e)
+						// Try the WebView in the background first: a challenge that clears itself is
+						// exactly what the resolver is for, and the user should not have to tap
+						// through a dialogue when no interaction was needed.
+						CloudFlareLog.d("auto resolve start: ${e.url}")
+						val resolved = captchaHandlerProvider.get().handle(e, AUTO_RESOLVE_TIMEOUT)
+						CloudFlareLog.d("auto resolve result=$resolved for ${e.url}")
+						if (resolved) {
+							true
+						} else {
+							resolveCF(e)
+						}
 					}
 
 					is AuthRequiredException -> {
@@ -199,12 +212,14 @@ class ExceptionResolver private constructor(
 		constructor(
 			private val settings: AppSettings,
 			private val scrobblerAuthHelperProvider: Provider<ScrobblerAuthHelper>,
+			private val captchaHandlerProvider: Provider<CaptchaHandler>,
 		) {
 			fun create(fragment: Fragment) =
 				ExceptionResolver(
 					host = Host.FragmentHost(fragment),
 					settings = settings,
 					scrobblerAuthHelperProvider = scrobblerAuthHelperProvider,
+					captchaHandlerProvider = captchaHandlerProvider,
 				)
 
 			fun create(activity: FragmentActivity) =
@@ -212,6 +227,7 @@ class ExceptionResolver private constructor(
 					host = Host.ActivityHost(activity),
 					settings = settings,
 					scrobblerAuthHelperProvider = scrobblerAuthHelperProvider,
+					captchaHandlerProvider = captchaHandlerProvider,
 				)
 		}
 
@@ -262,6 +278,9 @@ class ExceptionResolver private constructor(
 	}
 
 	companion object {
+		/** The dialogue appears if nothing happens by then, so the silent attempt must not drag. */
+		private const val AUTO_RESOLVE_TIMEOUT = 15_000L
+
 		@StringRes
 		fun getResolveStringId(e: Throwable) =
 			when (e) {

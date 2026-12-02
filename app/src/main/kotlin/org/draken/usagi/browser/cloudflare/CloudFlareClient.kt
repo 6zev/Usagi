@@ -228,14 +228,19 @@ class CloudFlareClient(
 				"finished=$pageFinished clearance=${describeClearance()}",
 		)
 		when (action) {
-			ChallengeAction.PASS -> pass()
+			ChallengeAction.PASS -> {
+				pass()
+			}
+
 			ChallengeAction.CLICK -> {
 				probe.turnstileCenter?.let { clickAt(webView, it) }
 				turnstileClicks++
 				scheduleRecheck(webView, RECHECK_INTERVAL)
 			}
 
-			ChallengeAction.WAIT -> scheduleRecheck(webView)
+			ChallengeAction.WAIT -> {
+				scheduleRecheck(webView)
+			}
 		}
 	}
 
