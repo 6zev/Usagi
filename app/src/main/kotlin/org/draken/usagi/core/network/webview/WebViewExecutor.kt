@@ -58,8 +58,6 @@ class WebViewExecutor
 		/** Origin whose document the transport currently has loaded; reused to avoid a reload per call. */
 		private var loadedOrigin: String? = null
 
-		/** Origins where an in-page fetch is refused, so later GETs skip straight to a navigation. */
-		private val navigationOnlyOrigins = mutableSetOf<String>()
 		private val mutex = Mutex()
 		private val challengeCoordinator = HostChallengeCoordinator()
 
@@ -113,8 +111,6 @@ class WebViewExecutor
 			body: ByteArray?,
 			userAgent: String?,
 			timeout: Long,
-			/** Reading the URL by navigation only makes sense for pages: an API path would come back as HTML. */
-			allowNavigation: Boolean,
 		): WebViewResponse? =
 			mutex.withLock {
 				withContext(Dispatchers.Main.immediate) {
@@ -124,23 +120,25 @@ class WebViewExecutor
 						userAgent?.takeIf { it.isNotBlank() }?.let { webView.settings.userAgentString = it }
 						CloudFlareLog.d("webview fetch start: $method $url")
 						if (loadedOrigin != origin) {
-							awaitPage(webView, origin, timeout)
+							if (!awaitPage(webView, origin, timeout)) {
+								CloudFlareLog.w("origin did not load: $origin")
+								return@withContext null
+							}
 							loadedOrigin = origin
 						}
 						val isGet = method.equals("GET", ignoreCase = true)
+						// The in-page fetch is the cheap path; a navigation (GET) or a form submit (POST)
+						// is the one Cloudflare actually serves, and it is also how JSON endpoints answer.
+						val inPage = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
 						val fetched =
-							if (navigationOnlyOrigins.contains(origin)) {
-								if (isGet && allowNavigation) loadDocument(webView, url, timeout) else null
+							if (inPage != null && inPage.status in 200..299 && !looksLikeChallenge(inPage.body)) {
+								inPage
 							} else {
-								val inPage = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
-								if (inPage != null && inPage.status in 200..299 && !looksLikeChallenge(inPage.body)) {
-									inPage
-								} else if (isGet && allowNavigation) {
-									CloudFlareLog.d("in-page fetch refused for $url, reading it by navigation")
-									navigationOnlyOrigins.add(origin)
+								CloudFlareLog.d("in-page fetch refused for $url, replaying it as a navigation")
+								if (isGet) {
 									loadDocument(webView, url, timeout)
 								} else {
-									null
+									submitForm(webView, url, body, timeout)
 								}
 							}
 						CloudFlareLog.d("webview fetch result: ${fetched?.status}/${fetched?.body?.length} for $url")
@@ -170,7 +168,7 @@ class WebViewExecutor
 			webView: WebView,
 			url: String,
 			timeout: Long,
-		) {
+		): Boolean =
 			withTimeoutOrNull(timeout) {
 				suspendCoroutine<Unit> { cont ->
 					var done = false
@@ -187,8 +185,7 @@ class WebViewExecutor
 						}
 					webView.loadUrl(url)
 				}
-			}
-		}
+			} != null
 
 		private suspend fun evaluate(
 			webView: WebView,
@@ -206,9 +203,85 @@ class WebViewExecutor
 			url: String,
 			timeout: Long,
 		): WebViewResponse? {
-			awaitPage(webView, url, timeout)
+			// Reading the document after a timed-out load would return the page we were already on.
+			if (!awaitPage(webView, url, timeout)) return null
 			val body = unquoteJson(evaluate(webView, READ_DOCUMENT_SCRIPT, timeout))
 			return body?.takeIf { it.isNotBlank() }?.let { WebViewResponse(200, null, it) }
+		}
+
+		/**
+		 * POSTs cannot be replayed by a plain navigation, but a form submit *is* a navigation, and a
+		 * navigation is what Cloudflare serves. Fields are posted from the already loaded page.
+		 */
+		private suspend fun submitForm(
+			webView: WebView,
+			url: String,
+			body: ByteArray?,
+			timeout: Long,
+		): WebViewResponse? {
+			val fields = parseFormBody(body) ?: return null
+			val raw =
+				withTimeoutOrNull(timeout) {
+					suspendCoroutine<String?> { cont ->
+						var resumed = false
+						webView.webViewClient =
+							object : WebViewClient() {
+								override fun onPageFinished(
+									view: WebView,
+									pageUrl: String,
+								) {
+									if (resumed) return
+									resumed = true
+									view.evaluateJavascript(READ_DOCUMENT_SCRIPT) { cont.resume(it) }
+								}
+							}
+						webView.evaluateJavascript(formScript(url, fields), null)
+					}
+				}
+			val text = unquoteJson(raw) ?: return null
+			return text.takeIf { it.isNotBlank() }?.let { WebViewResponse(200, null, it) }
+		}
+
+		private fun parseFormBody(body: ByteArray?): List<Pair<String, String>>? {
+			val text = body?.takeIf { it.isNotEmpty() }?.let { String(it, Charsets.UTF_8) } ?: return null
+			val pairs =
+				text.split('&').mapNotNull { part ->
+					val index = part.indexOf('=')
+					if (index <= 0) return@mapNotNull null
+					val name = java.net.URLDecoder.decode(part.substring(0, index), "UTF-8")
+					val value = java.net.URLDecoder.decode(part.substring(index + 1), "UTF-8")
+					name to value
+				}
+			return pairs.takeIf { it.isNotEmpty() && it.size == text.split('&').size }
+		}
+
+		private fun formScript(
+			url: String,
+			fields: List<Pair<String, String>>,
+		): String {
+			val data =
+				fields.joinToString(",") {
+					"['${escapeJs(it.first)}','${escapeJs(it.second)}']"
+				}
+			return """
+				(function () {
+					try {
+						var form = document.createElement('form');
+						form.method = 'POST';
+						form.action = '${escapeJs(url)}';
+						form.style.display = 'none';
+						[$data].forEach(function (pair) {
+							var input = document.createElement('input');
+							input.type = 'hidden';
+							input.name = pair[0];
+							input.value = pair[1];
+							form.appendChild(input);
+						});
+						document.body.appendChild(form);
+						form.submit();
+					} catch (e) { }
+				})()
+			"""
 		}
 
 		private suspend fun runInPageFetch(

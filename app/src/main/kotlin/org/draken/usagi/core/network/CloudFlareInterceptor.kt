@@ -26,7 +26,7 @@ private const val FALLBACK_TIMEOUT_MS = 15_000L
 private const val SOLVE_TIMEOUT_MS = 20_000L
 private const val MAX_FALLBACK_FAILURES = 3
 private const val MAX_FALLBACK_BODY = 4_000_000
-private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp")
+private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".ico", ".svg")
 
 @Singleton
 class CloudFlareInterceptor
@@ -140,7 +140,6 @@ class CloudFlareInterceptor
 									body = request.bodyBytes(),
 									userAgent = request.header(CommonHeaders.USER_AGENT),
 									timeout = FALLBACK_TIMEOUT_MS,
-									allowNavigation = isDocumentRequest(request) && request.method == "GET",
 								)
 						}
 					}
@@ -178,14 +177,6 @@ class CloudFlareInterceptor
 					}
 				}
 			}.getOrNull()
-
-		/** Pages can be re-read by navigation; JSON/API answers cannot, they would come back as HTML. */
-		private fun isDocumentRequest(request: Request): Boolean {
-			val accept = request.header("Accept").orEmpty().lowercase()
-			if (accept.isNotEmpty()) return accept.contains("text/html") || accept.contains("xhtml")
-			val path = request.url.encodedPath.lowercase()
-			return !path.contains("/api/") && !path.endsWith(".json")
-		}
 
 		private fun isBinaryRequest(request: Request): Boolean {
 			val accept = request.header("Accept").orEmpty().lowercase()
