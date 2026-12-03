@@ -18,10 +18,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.draken.usagi.core.exceptions.CloudFlareException
-import org.draken.usagi.core.network.CommonHeaders
 import org.draken.usagi.core.network.cookies.MutableCookieJar
 import org.draken.usagi.core.network.proxy.ProxyProvider
-import org.draken.usagi.core.parser.MangaParserRepository
 import org.draken.usagi.core.parser.MangaRepository
 import org.draken.usagi.core.parser.external.ExtensionActivityTracker
 import org.draken.usagi.core.prefs.AppSettings
@@ -109,7 +107,6 @@ class WebViewExecutor
 			method: String,
 			requestHeaders: Map<String, String>,
 			body: ByteArray?,
-			userAgent: String?,
 			timeout: Long,
 		): WebViewResponse? =
 			mutex.withLock {
@@ -117,7 +114,6 @@ class WebViewExecutor
 					val webView = obtainWebView()
 					val origin = url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" } ?: return@withContext null
 					try {
-						userAgent?.takeIf { it.isNotBlank() }?.let { webView.settings.userAgentString = it }
 						CloudFlareLog.d("webview fetch start: $method $url")
 						if (loadedOrigin != origin) {
 							if (!awaitPage(webView, origin, timeout)) {
@@ -153,12 +149,6 @@ class WebViewExecutor
 					}
 				}
 			}
-
-		/**
-		 * The user agent OkHttp will send for this source. The WebView must use the very same string:
-		 * a clearance is bound to the client that earned it, user agent included.
-		 */
-		fun userAgentFor(source: MangaSource?): String? = source?.getUserAgent() ?: defaultUserAgent
 
 		/** Drops the page the transport keeps loaded, so the next fetch starts from a clean WebView. */
 		suspend fun releaseTransportPage() {
@@ -322,10 +312,6 @@ class WebViewExecutor
 					withContext(Dispatchers.Main.immediate) {
 						val webView = obtainWebView()
 						try {
-							val userAgent = exception.requestHeaders["User-Agent"] ?: exception.source.getUserAgent()
-							userAgent?.let {
-								webView.settings.userAgentString = it
-							}
 							val solved =
 								withTimeoutOrNull(timeout) {
 									suspendCancellableCoroutine<Unit> { cont ->
@@ -371,11 +357,6 @@ class WebViewExecutor
 					it.resumeTimers()
 				}
 			}
-		}
-
-		private fun MangaSource.getUserAgent(): String? {
-			val repository = mangaRepositoryFactoryProvider.get().create(this) as? MangaParserRepository
-			return repository?.getRequestHeaders()?.get(CommonHeaders.USER_AGENT)
 		}
 
 		@MainThread

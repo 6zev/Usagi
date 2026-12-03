@@ -38,7 +38,7 @@ class CloudFlareInterceptor
 		private val fallbackFailures = ConcurrentHashMap<String, Int>()
 
 		override fun intercept(chain: Interceptor.Chain): Response {
-			val request = chain.request()
+			val request = alignUserAgent(chain.request())
 			val response = chain.proceed(request)
 			val protection = CloudFlareHelper.checkResponseForProtection(response)
 			val mitigated = response.header(CF_MITIGATED)
@@ -85,6 +85,28 @@ class CloudFlareInterceptor
 			)
 		}
 
+		/**
+		 * A clearance is bound to the user agent that earned it, and the WebView solves with its own
+		 * default one. Requests to a host that already holds a clearance are therefore sent with that
+		 * same string, whatever the extension declared.
+		 */
+		private fun alignUserAgent(request: Request): Request {
+			val cleared =
+				runCatching {
+					CloudFlareHelper.getClearanceCookie(cookieJar, request.url.toString()) != null
+				}.getOrDefault(false)
+			if (!cleared) return request
+			val webViewAgent =
+				runCatching { webViewExecutorProvider.get().defaultUserAgent }.getOrNull()
+					?: return request
+			if (request.header(CommonHeaders.USER_AGENT) == webViewAgent) return request
+			CloudFlareLog.d("aligning user agent for ${request.url.host}")
+			return request
+				.newBuilder()
+				.header(CommonHeaders.USER_AGENT, webViewAgent)
+				.build()
+		}
+
 		private fun isChallenged(response: Response): Boolean {
 			val mitigated = response.header(CF_MITIGATED)
 			return response.code == 403 ||
@@ -103,6 +125,13 @@ class CloudFlareInterceptor
 						headers = request.headers,
 					)
 				runBlocking {
+					// A clearance that the site already refused stays refused; drop it so the solver
+					// earns a fresh one for the user agent both sides now agree on.
+					runCatching {
+						cookieJar.removeCookies(request.url) { cookie ->
+							CloudFlareHelper.isCloudFlareCookie(cookie.name)
+						}
+					}.onFailure { CloudFlareLog.w("cookie cleanup failed: ${it.javaClass.simpleName}") }
 					webViewExecutorProvider.get().tryResolveCaptcha(exception, SOLVE_TIMEOUT_MS)
 				}
 			}.onFailure {
@@ -138,9 +167,6 @@ class CloudFlareInterceptor
 									method = request.method,
 									requestHeaders = request.headers.toMap(),
 									body = request.bodyBytes(),
-									userAgent =
-										request.header(CommonHeaders.USER_AGENT)
-											?: webViewExecutorProvider.get().userAgentFor(request.tag(MangaSource::class.java)),
 									timeout = FALLBACK_TIMEOUT_MS,
 								)
 						}
