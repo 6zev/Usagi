@@ -26,6 +26,21 @@ private const val FALLBACK_TIMEOUT_MS = 15_000L
 private const val SOLVE_TIMEOUT_MS = 20_000L
 private const val MAX_FALLBACK_FAILURES = 3
 private const val MAX_FALLBACK_BODY = 4_000_000
+/**
+ * Hosts that answered a challenge even though the request was indistinguishable from a browser one.
+ * The remaining difference is the TLS fingerprint, which cannot be faked from OkHttp, so those hosts
+ * are served by the WebView from then on.
+ */
+internal object ChallengedHosts {
+	private val hosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+	fun add(host: String) {
+		if (hosts.add(host)) CloudFlareLog.w("routing $host through the WebView from now on")
+	}
+
+	fun contains(host: String): Boolean = hosts.contains(host)
+}
+
 private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".ico", ".svg")
 
 @Singleton
@@ -39,6 +54,12 @@ class CloudFlareInterceptor
 
 		override fun intercept(chain: Interceptor.Chain): Response {
 			val request = alignUserAgent(chain.request())
+			// Once a host is known to refuse this client no matter what (cookie, user agent and
+			// client hints all present and still challenged), asking OkHttp again only produces a
+			// wall. Hand every such request to the WebView, which is the client the site accepts.
+			if (ChallengedHosts.contains(request.url.host) && !isBinaryRequest(request)) {
+				tryWebViewFallback(request)?.let { return it }
+			}
 			val response = chain.proceed(request)
 			val protection = CloudFlareHelper.checkResponseForProtection(response)
 			val mitigated = response.header(CF_MITIGATED)
@@ -65,6 +86,7 @@ class CloudFlareInterceptor
 			if (!challenged) {
 				return response
 			}
+			ChallengedHosts.add(request.url.host)
 			response.closeQuietly()
 			// A clearance earned by the WebView is bound to that client, so OkHttp can still be refused
 			// while the same URL loads fine in the page. Replay it there before giving up.

@@ -295,8 +295,20 @@ class WebViewExecutor
 			body: ByteArray?,
 			timeout: Long,
 		): WebViewResponse? {
-			val script = fetchScript(url, method, requestHeaders, body)
-			return parseFetchPayload(evaluate(webView, script, timeout))
+			// A synchronous XHR is refused by current Chromium, so the fetch is started and its
+			// result polled; `fetch` also carries the browser's own headers, which is what the site
+			// checks before answering a JSON endpoint.
+			if (evaluate(webView, fetchScript(url, method, requestHeaders, body), timeout) == null) {
+				return null
+			}
+			val deadline = android.os.SystemClock.elapsedRealtime() + timeout
+			while (android.os.SystemClock.elapsedRealtime() < deadline) {
+				val value = unquoteJson(evaluate(webView, FETCH_RESULT_SCRIPT, 2_000))
+				if (value != null) return parseAsyncPayload(value)
+				kotlinx.coroutines.delay(120)
+			}
+			CloudFlareLog.d("in-page fetch timed out for $url")
+			return null
 		}
 
 		suspend fun tryResolveCaptcha(
@@ -438,49 +450,57 @@ class WebViewExecutor
 			requestHeaders: Map<String, String>,
 			body: ByteArray?,
 		): String {
-			val headerPairs =
-				requestHeaders.entries.joinToString(",") {
-					"['${escapeJs(it.key)}','${escapeJs(it.value)}']"
-				}
+			// Headers a page is not allowed to set are dropped instead of throwing inside the script.
+			val forbidden = setOf("cookie", "host", "content-length", "connection", "accept-encoding", "referer", "origin", "user-agent")
+			val headerObject =
+				requestHeaders.entries
+					.filterNot { forbidden.contains(it.key.lowercase()) }
+					.joinToString(",", "{", "}") { "'${escapeJs(it.key)}':'${escapeJs(it.value)}'" }
 			val bodyLiteral =
 				body
 					?.takeIf { it.isNotEmpty() }
-					?.let { "'" + android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) + "'" }
-					?.let { "atob($it)" }
+					?.let { "atob('" + android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) + "')" }
 					?: "null"
 			return """
 				(function () {
 					try {
-						var x = new XMLHttpRequest();
-						x.open('${escapeJs(method)}', '${escapeJs(url)}', false);
-						x.withCredentials = true;
-						[$headerPairs].forEach(function (h) {
-							try { x.setRequestHeader(h[0], h[1]); } catch (e) { }
-						});
-						x.send($bodyLiteral);
-						var text = x.responseText || '';
-						var encoded = btoa(unescape(encodeURIComponent(text)));
-						return x.status + '|' + (x.getResponseHeader('Content-Type') || '') + '|' + encoded;
+						window.__usagiFetch = null;
+						var init = {
+							method: '${escapeJs(method)}',
+							credentials: 'include',
+							headers: $headerObject
+						};
+						var payload = $bodyLiteral;
+						if (payload !== null) { init.body = payload; }
+						fetch('${escapeJs(url)}', init)
+							.then(function (r) {
+								return r.text().then(function (t) {
+									window.__usagiFetch = JSON.stringify({
+										s: r.status,
+										ct: r.headers.get('content-type') || '',
+										b: t
+									});
+								});
+							})
+							.catch(function (e) {
+								window.__usagiFetch = JSON.stringify({s: 0, ct: '', b: 'ERR:' + e});
+							});
+						return true;
 					} catch (e) {
-						return '0||';
+						return false;
 					}
 				})()
 			"""
 		}
 
-		private fun parseFetchPayload(raw: String?): WebViewResponse? {
-			val value = unquoteJson(raw) ?: return null
-			val parts = value.split('|', limit = 3)
-			if (parts.size < 3) return null
-			val status = parts[0].trim().toIntOrNull() ?: return null
+		private fun parseAsyncPayload(value: String): WebViewResponse? {
+			val json = runCatching { org.json.JSONObject(value) }.getOrNull() ?: return null
+			val status = json.optInt("s", 0)
 			if (status <= 0) return null
-			val bytes =
-				runCatching { android.util.Base64.decode(parts[2], android.util.Base64.DEFAULT) }
-					.getOrNull() ?: return null
 			return WebViewResponse(
 				status = status,
-				contentType = parts[1].trim().takeUnless { it.isEmpty() },
-				body = String(bytes, Charsets.UTF_8),
+				contentType = json.optString("ct").takeUnless { it.isEmpty() },
+				body = json.optString("b"),
 			)
 		}
 
@@ -495,6 +515,9 @@ class WebViewExecutor
 		private companion object {
 			/** Low enough to be invisible, non-zero because a fully transparent view is never drawn. */
 			private const val RENDER_ALPHA = 0.02f
+
+			/** Reads what the asynchronous fetch stored, or null while it is still running. */
+			private const val FETCH_RESULT_SCRIPT = "window.__usagiFetch ? window.__usagiFetch : null"
 
 			/** Html for real pages, plain text for API endpoints, otherwise the JSON comes back wrapped. */
 			private const val READ_DOCUMENT_SCRIPT = """
