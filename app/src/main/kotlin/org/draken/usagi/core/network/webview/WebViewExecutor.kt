@@ -215,7 +215,12 @@ class WebViewExecutor
 			body: ByteArray?,
 			timeout: Long,
 		): WebViewResponse? {
-			val fields = parseFormBody(body) ?: return null
+			val fields = parseFormBody(body)
+			if (fields == null) {
+				CloudFlareLog.d("cannot replay $url as a form: unsupported body")
+				return null
+			}
+			CloudFlareLog.d("form replay for $url (${fields.size} field(s))")
 			val raw =
 				withTimeoutOrNull(timeout) {
 					suspendCoroutine<String?> { cont ->
@@ -239,7 +244,9 @@ class WebViewExecutor
 		}
 
 		private fun parseFormBody(body: ByteArray?): List<Pair<String, String>>? {
-			val text = body?.takeIf { it.isNotEmpty() }?.let { String(it, Charsets.UTF_8) } ?: return null
+			// An empty form still submits as a POST navigation, which is all some ajax endpoints need.
+			if (body == null || body.isEmpty()) return emptyList()
+			val text = String(body, Charsets.UTF_8)
 			val pairs =
 				text.split('&').mapNotNull { part ->
 					val index = part.indexOf('=')
