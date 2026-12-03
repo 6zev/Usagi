@@ -298,13 +298,17 @@ class WebViewExecutor
 			// A synchronous XHR is refused by current Chromium, so the fetch is started and its
 			// result polled; `fetch` also carries the browser's own headers, which is what the site
 			// checks before answering a JSON endpoint.
-			if (evaluate(webView, fetchScript(url, method, requestHeaders, body), timeout) == null) {
-				return null
-			}
+			// The script returns a boolean, which `evaluate` cannot hand back as a string, so the
+			// kick-off result says nothing: start it and read what it stores.
+			evaluate(webView, fetchScript(url, method, requestHeaders, body), timeout)
 			val deadline = android.os.SystemClock.elapsedRealtime() + timeout
 			while (android.os.SystemClock.elapsedRealtime() < deadline) {
 				val value = unquoteJson(evaluate(webView, FETCH_RESULT_SCRIPT, 2_000))
-				if (value != null) return parseAsyncPayload(value)
+				if (value != null) {
+					val parsed = parseAsyncPayload(value)
+					CloudFlareLog.d("in-page fetch for $url -> ${parsed?.status ?: "error"} (${parsed?.body?.length ?: 0} chars)")
+					return parsed
+				}
 				kotlinx.coroutines.delay(120)
 			}
 			CloudFlareLog.d("in-page fetch timed out for $url")
