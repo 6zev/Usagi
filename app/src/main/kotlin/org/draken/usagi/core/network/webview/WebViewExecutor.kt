@@ -122,19 +122,29 @@ class WebViewExecutor
 							}
 							loadedOrigin = origin
 						}
-						val isGet = method.equals("GET", ignoreCase = true)
-						// The in-page fetch is the cheap path; a navigation (GET) or a form submit (POST)
-						// is the one Cloudflare actually serves, and it is also how JSON endpoints answer.
 						val inPage = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
-						val fetched =
-							if (inPage != null && inPage.status in 200..299 && !looksLikeChallenge(inPage.body)) {
+						val usable =
+							inPage != null && inPage.status in 200..299 && !looksLikeChallenge(inPage.body)
+						val fetched: WebViewResponse? =
+							if (usable) {
 								inPage
 							} else {
-								CloudFlareLog.d("in-page fetch refused for $url, replaying it as a navigation")
-								if (isGet) {
-									loadDocument(webView, url, timeout)
+								// The page the fetch came from was itself still on the challenge, so it answered
+								// with the challenge page. A navigation is what Cloudflare solves: reload the
+								// origin (that is where the clearance is earned) and ask again.
+								CloudFlareLog.d("in-page fetch blocked for $url, reloading the origin first")
+								loadedOrigin = null
+								if (awaitPage(webView, origin, timeout)) {
+									kotlinx.coroutines.delay(SETTLE_DELAY_MS)
+									loadedOrigin = origin
+									val retried = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
+									if (retried != null && retried.status in 200..299 && !looksLikeChallenge(retried.body)) {
+										retried
+									} else {
+										navigateOrSubmit(webView, url, method, body, timeout)
+									}
 								} else {
-									submitForm(webView, url, body, timeout)
+									navigateOrSubmit(webView, url, method, body, timeout)
 								}
 							}
 						CloudFlareLog.d("webview fetch result: ${fetched?.status}/${fetched?.body?.length} for $url")
@@ -193,6 +203,21 @@ class WebViewExecutor
 					webView.evaluateJavascript(script) { cont.resume(it) }
 				}
 			}
+
+		private suspend fun navigateOrSubmit(
+			webView: WebView,
+			url: String,
+			method: String,
+			body: ByteArray?,
+			timeout: Long,
+		): WebViewResponse? {
+			CloudFlareLog.d("replaying $url as a navigation")
+			return if (method.equals("GET", ignoreCase = true)) {
+				loadDocument(webView, url, timeout)
+			} else {
+				submitForm(webView, url, body, timeout)
+			}
+		}
 
 		private suspend fun loadDocument(
 			webView: WebView,
@@ -519,6 +544,9 @@ class WebViewExecutor
 		private companion object {
 			/** Low enough to be invisible, non-zero because a fully transparent view is never drawn. */
 			private const val RENDER_ALPHA = 0.02f
+
+			/** A cleared page still needs a moment to finish whatever the challenge left running. */
+			private const val SETTLE_DELAY_MS = 1_500L
 
 			/** Reads what the asynchronous fetch stored, or null while it is still running. */
 			private const val FETCH_RESULT_SCRIPT = "window.__usagiFetch ? window.__usagiFetch : null"
