@@ -120,6 +120,7 @@ class WebViewExecutor
 								CloudFlareLog.w("origin did not load: $origin")
 								return@withContext null
 							}
+							settleChallenge(webView, SETTLE_TIMEOUT_MS)
 							loadedOrigin = origin
 						}
 						val inPage = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
@@ -135,7 +136,7 @@ class WebViewExecutor
 								CloudFlareLog.d("in-page fetch blocked for $url, reloading the origin first")
 								loadedOrigin = null
 								if (awaitPage(webView, origin, timeout)) {
-									kotlinx.coroutines.delay(SETTLE_DELAY_MS)
+									settleChallenge(webView, SETTLE_TIMEOUT_MS)
 									loadedOrigin = origin
 									val retried = runInPageFetch(webView, url, method, requestHeaders, body, timeout)
 									if (retried != null && retried.status in 200..299 && !looksLikeChallenge(retried.body)) {
@@ -203,6 +204,49 @@ class WebViewExecutor
 					webView.evaluateJavascript(script) { cont.resume(it) }
 				}
 			}
+
+		/**
+		 * Waits until the loaded document stops showing a challenge, tapping a Turnstile widget when it
+		 * asks for a click. Cloudflare only clears the page once its own script has run, so a fetch
+		 * issued the instant `onPageFinished` fires lands on the challenge page.
+		 */
+		private suspend fun settleChallenge(
+			webView: WebView,
+			timeout: Long,
+		): Boolean {
+			val deadline = android.os.SystemClock.elapsedRealtime() + timeout
+			var clicks = 0
+			while (android.os.SystemClock.elapsedRealtime() < deadline) {
+				val probe = parseChallengeProbe(evaluate(webView, CHALLENGE_PROBE_SCRIPT, 2_000))
+				CloudFlareLog.d(
+					"settle probe clean=${probe.isClean} challenge=${probe.hasChallenge} " +
+						"turnstile=${probe.hasTurnstile} token=${probe.hasToken} text=${probe.bodyTextLength}",
+				)
+				if (probe.isClean) return true
+				if (probe.hasTurnstile && !probe.hasToken && clicks < MAX_TURNSTILE_CLICKS) {
+					clicks++
+					CloudFlareLog.d("settle tapping the turnstile widget ($clicks)")
+					probe.turnstileCenter?.let { clickAt(webView, it) }
+				}
+				kotlinx.coroutines.delay(POLL_INTERVAL_MS)
+			}
+			return false
+		}
+
+		private fun clickAt(
+			view: WebView,
+			center: Pair<Int, Int>,
+		) {
+			val now = android.os.SystemClock.uptimeMillis()
+			val down = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, center.first.toFloat(), center.second.toFloat(), 0)
+			val up = android.view.MotionEvent.obtain(now, now + 60, android.view.MotionEvent.ACTION_UP, center.first.toFloat(), center.second.toFloat(), 0)
+			runCatching {
+				view.dispatchTouchEvent(down)
+				view.dispatchTouchEvent(up)
+			}
+			down.recycle()
+			up.recycle()
+		}
 
 		private suspend fun navigateOrSubmit(
 			webView: WebView,
@@ -545,8 +589,10 @@ class WebViewExecutor
 			/** Low enough to be invisible, non-zero because a fully transparent view is never drawn. */
 			private const val RENDER_ALPHA = 0.02f
 
-			/** A cleared page still needs a moment to finish whatever the challenge left running. */
-			private const val SETTLE_DELAY_MS = 1_500L
+			/** How long a page may take to clear its own challenge before the fetch is attempted. */
+			private const val SETTLE_TIMEOUT_MS = 12_000L
+			private const val POLL_INTERVAL_MS = 350L
+			private const val MAX_TURNSTILE_CLICKS = 3
 
 			/** Reads what the asynchronous fetch stored, or null while it is still running. */
 			private const val FETCH_RESULT_SCRIPT = "window.__usagiFetch ? window.__usagiFetch : null"
